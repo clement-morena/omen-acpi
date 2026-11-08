@@ -16,7 +16,7 @@ readonly ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly COLLECT="$ROOT/scripts/01-collect-acpi.sh"
 readonly BUILD="$ROOT/scripts/02-build-dsdt.sh"
 readonly STANZA_PY="$ROOT/scripts/refind_stanza.py"
-readonly DEFAULT_TITLE='Pop!_OS (omen-acpi s5 fix)'
+readonly DEFAULT_TITLE='KUbuntu'
 
 readonly EXPECTED_PRODUCT="OMEN Gaming Laptop 16-ap0xxx"
 readonly EXPECTED_BOARD="8E35"
@@ -32,9 +32,17 @@ readonly COMBINED_INITRD="$PAYLOAD_DIR/s5-initrd.img"
 readonly MANIFEST="$PAYLOAD_DIR/s5-manifest.txt"
 readonly CONF_BACKUP="/boot/efi/EFI/refind/refind.conf.omen-acpi-s5-before"
 readonly STARTUP_DESKTOP_NAME="omen-acpi-dsdt-check.desktop"
+readonly SYNC_SERVICE_NAME="omen-acpi-sync.service"
+readonly SYNC_UNIT_PATH="/etc/systemd/system/${SYNC_SERVICE_NAME}"
+readonly SYNC_HOOK_NAME="omen-acpi-sync"
+readonly SYNC_HOOK_PATH="/etc/initramfs/post-update.d/${SYNC_HOOK_NAME}"
 
 MENU_TITLE="$DEFAULT_TITLE"
+BASE_MENU_TITLE="$DEFAULT_TITLE"
 TITLE_FROM_USER=0
+ASSUME_YES=0
+ALLOW_OVERRIDE_BOOT=0
+TARGET_KERNEL=""
 
 die() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -45,27 +53,51 @@ need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Missing command: $1"
 }
 
+# Re-exec the same omen-acpi invocation under sudo when not root.
+escalate_root() {
+    if ((EUID == 0)); then
+        return 0
+    fi
+    need_cmd sudo
+    exec sudo -- "$0" "$@"
+}
+
 usage() {
     cat <<EOF
-Usage: omen-acpi {install|repair|status|remove} [--title NAME]
+Usage: omen-acpi {install|repair|sync|status|remove|enable-kernel-sync|disable-kernel-sync} [--title NAME] [--kernel VER] [--yes]
 
 Debian-based rEFInd installer for the S5 DSDT override.
 
   install   Collect this machine's DSDT, build the s5 variant, and append one
             manual rEFInd stanza. Does not edit refind_linux.conf.
             Then asks whether to run the DSDT revision check at each
-            graphical login.
+            graphical login, and whether to refresh the stanza automatically
+            after kernel or initrd updates.
   repair    Keep the existing override and rebuild the initrd copy after a
-            driver update. Also rewrites the owned stanza.
-  status    Show whether the stanza, the early CPIO, and the login check
-            are present.
-  remove    Delete the marked stanza, /boot/omen-acpi/s5-*, and the login
-            check, if one was enabled.
+            driver or kernel update. Also rewrites the owned stanza and
+            refreshes the kernel version in the menu title.
+  sync      If the installed stanza targets another kernel or an older stock
+            initrd, run the same rewrite as repair. No-op when already
+            current or when the payload is absent. With automatic sync
+            enabled, a kernel package update retargets the custom icon to
+            the new kernel even while that icon is the current boot.
+  status    Show whether the stanza, the early CPIO, the login check, and
+            automatic kernel sync are present.
+  enable-kernel-sync
+            Install the systemd boot unit and initramfs hook. Asks for sudo.
+  disable-kernel-sync
+            Remove the systemd boot unit and initramfs hook. Asks for sudo.
+  remove    Delete the marked stanza, /boot/omen-acpi/s5-*, the login check,
+            and automatic kernel sync, if enabled.
 
-  --title NAME   Menu entry name. Default: ${DEFAULT_TITLE}
-                 install appends the running kernel version, including when
-                 --title is passed. repair does the same when --title is
-                 passed, and otherwise keeps the installed name.
+  --title NAME   Menu title prefix. Default: ${DEFAULT_TITLE}
+                 The installed entry is "{prefix} {kernel} omen-acpi".
+                 repair and sync keep the installed prefix unless --title is
+                 passed.
+  --kernel VER   For repair/sync: use this kernel instead of uname -r. The
+                 automatic initramfs hook passes the newly built version.
+  --yes          Skip the interactive confirmation on repair, sync, and
+                 remove. install still asks its setup questions.
 
 Stock return is the normal auto-detected Linux icon. rEFInd may remember the
 last selection, so pick that icon again after a test boot. This command does
@@ -88,20 +120,43 @@ except module.StanzaError as exc:
 PY
 }
 
+validate_kernel_arg() {
+    local version="$1"
+    [[ "$version" =~ ^[0-9A-Za-z._+-]+$ ]] || die "Refusing unusual kernel version: ${version}"
+}
+
 parse_title_args() {
     MENU_TITLE="$DEFAULT_TITLE"
+    BASE_MENU_TITLE="$DEFAULT_TITLE"
     TITLE_FROM_USER=0
+    ASSUME_YES=0
+    TARGET_KERNEL=""
     while (($#)); do
         case "$1" in
             --title)
                 shift
                 (($#)) || die "--title requires a menu name"
                 MENU_TITLE="$1"
+                BASE_MENU_TITLE="$1"
                 TITLE_FROM_USER=1
                 ;;
             --title=*)
                 MENU_TITLE="${1#--title=}"
+                BASE_MENU_TITLE="$MENU_TITLE"
                 TITLE_FROM_USER=1
+                ;;
+            --kernel)
+                shift
+                (($#)) || die "--kernel requires a version"
+                validate_kernel_arg "$1"
+                TARGET_KERNEL="$1"
+                ;;
+            --kernel=*)
+                TARGET_KERNEL="${1#--kernel=}"
+                validate_kernel_arg "$TARGET_KERNEL"
+                ;;
+            --yes|-y)
+                ASSUME_YES=1
                 ;;
             *)
                 die "Unknown argument: $1"
@@ -112,9 +167,18 @@ parse_title_args() {
     validate_menu_title
 }
 
+target_kernel() {
+    if [[ -n "$TARGET_KERNEL" ]]; then
+        printf '%s\n' "$TARGET_KERNEL"
+    else
+        kernel_version
+    fi
+}
+
 suffix_menu_title() {
     local version="${VOLUME_KERNEL:-}"
     [[ -n "$version" ]] || version="$(kernel_version)"
+    BASE_MENU_TITLE="$MENU_TITLE"
     MENU_TITLE="$(
         python3 - "$STANZA_PY" "$MENU_TITLE" "$version" <<'PY'
 import importlib.util
@@ -129,6 +193,69 @@ except module.StanzaError as exc:
     raise SystemExit(str(exc))
 PY
     )"
+}
+
+manifest_field() {
+    local key="$1" line
+    [[ -f "$MANIFEST" && ! -L "$MANIFEST" && -r "$MANIFEST" ]] || return 1
+    line="$(grep -m1 "^${key}=" -- "$MANIFEST" || true)"
+    [[ -n "$line" ]] || return 1
+    printf '%s\n' "${line#${key}=}"
+}
+
+retitle_menu_title() {
+    local new_kernel="${1:-${VOLUME_KERNEL:-}}" old_kernel="${2-}"
+    [[ -n "$new_kernel" ]] || new_kernel="$(kernel_version)"
+    MENU_TITLE="$(
+        python3 - "$STANZA_PY" "$MENU_TITLE" "$new_kernel" "$old_kernel" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("refind_stanza", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+old = sys.argv[4] or None
+try:
+    print(module.retitle_for_kernel(sys.argv[2], sys.argv[3], old))
+except module.StanzaError as exc:
+    raise SystemExit(str(exc))
+PY
+    )"
+}
+
+title_for_repair() {
+    local old_kernel="" base=""
+    if ((TITLE_FROM_USER == 1)); then
+        MENU_TITLE="$BASE_MENU_TITLE"
+        suffix_menu_title
+        return
+    fi
+    base="$(manifest_field BASE_TITLE || true)"
+    old_kernel="$(manifest_field KERNEL || true)"
+    if [[ -n "$base" ]]; then
+        MENU_TITLE="$base"
+        validate_menu_title
+        suffix_menu_title
+        return
+    fi
+    title_from_manifest
+    BASE_MENU_TITLE="$(
+        python3 - "$STANZA_PY" "$MENU_TITLE" "$old_kernel" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("refind_stanza", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+old = sys.argv[3] or None
+try:
+    print(module.base_title(sys.argv[2], old))
+except module.StanzaError as exc:
+    raise SystemExit(str(exc))
+PY
+    )"
+    MENU_TITLE="$BASE_MENU_TITLE"
+    suffix_menu_title
 }
 
 check_debian_family() {
@@ -195,16 +322,17 @@ check_gpu() {
 }
 
 check_table_upgrade() {
-    local config="/boot/config-$(uname -r)"
-    if [[ -r /proc/config.gz ]]; then
+    local version="${1:-$(target_kernel)}" config
+    config="/boot/config-${version}"
+    if [[ "$version" == "$(uname -r)" && -r /proc/config.gz ]]; then
         need_cmd gzip
         gzip -dc /proc/config.gz | grep -qx 'CONFIG_ACPI_TABLE_UPGRADE=y' \
-            || die "Running kernel does not have CONFIG_ACPI_TABLE_UPGRADE=y"
+            || die "Kernel ${version} does not have CONFIG_ACPI_TABLE_UPGRADE=y"
         return
     fi
-    [[ -r "$config" ]] || die "Cannot read kernel config to prove CONFIG_ACPI_TABLE_UPGRADE=y"
+    [[ -r "$config" ]] || die "Cannot read ${config} to prove CONFIG_ACPI_TABLE_UPGRADE=y"
     grep -qx 'CONFIG_ACPI_TABLE_UPGRADE=y' "$config" \
-        || die "Running kernel does not have CONFIG_ACPI_TABLE_UPGRADE=y"
+        || die "Kernel ${version} does not have CONFIG_ACPI_TABLE_UPGRADE=y"
 }
 
 check_secure_boot() {
@@ -236,8 +364,9 @@ partuuid_of() {
 
 volume_layout() {
     local version="${1-}" kernel_file initrd_file mount source partuuid
-    local loader stock_rel early_rel cmdline_initrd
-    version="${version:-$(kernel_version)}"
+    local loader stock_rel early_rel cmdline_initrd cmdline_norm combined_rel running
+    version="${version:-$(target_kernel)}"
+    running="$(kernel_version)"
     kernel_file="/boot/vmlinuz-${version}"
     initrd_file="/boot/initrd.img-${version}"
     [[ -f "$kernel_file" && ! -L "$kernel_file" ]] || die "Kernel is missing or is a symlink: ${kernel_file}"
@@ -267,24 +396,36 @@ PY
     [[ "$early_rel" != .. && "$early_rel" != ../* ]] \
         || die "Early CPIO would not live on the kernel volume: ${EARLY_CPIO}"
 
-    cmdline_initrd="$(awk '{
-        for (i = 1; i <= NF; i++) {
-            if ($i ~ /^initrd=/) {
-                print substr($i, 8)
-                count++
+    combined_rel="$(dirname -- "$early_rel")/s5-initrd.img"
+    # Retargeting a newly installed kernel happens before reboot, so the
+    # running cmdline still names the previous kernel. Skip that check then.
+    if [[ "$version" == "$running" ]]; then
+        cmdline_initrd="$(awk '{
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^initrd=/) {
+                    print substr($i, 8)
+                    count++
+                }
             }
-        }
-        if (count != 1) exit 1
-    }' /proc/cmdline)" || die "Expected exactly one initrd= token on the running command line"
-    [[ "${cmdline_initrd//\\//}" == "$stock_rel" ]] \
-        || die "Running boot initrd (${cmdline_initrd}) is not the stock file this stanza would use (${stock_rel}). Boot the normal rEFInd icon first."
+            if (count != 1) exit 1
+        }' /proc/cmdline)" || die "Expected exactly one initrd= token on the running command line"
+        cmdline_norm="${cmdline_initrd//\\//}"
+        cmdline_norm="${cmdline_norm#/}"
+        if [[ "$cmdline_norm" == "$stock_rel" ]]; then
+            :
+        elif ((ALLOW_OVERRIDE_BOOT == 1)) && [[ "$cmdline_norm" == "$combined_rel" ]]; then
+            :
+        else
+            die "Running boot initrd (${cmdline_initrd}) is not the stock file this stanza would use (${stock_rel}). Boot the normal rEFInd icon first."
+        fi
+    fi
 
     VOLUME_MOUNT="$mount"
     VOLUME_PARTUUID="$partuuid"
     VOLUME_LOADER="$loader"
     VOLUME_STOCK="/${stock_rel}"
     VOLUME_EARLY="/${early_rel}"
-    VOLUME_COMBINED="/$(dirname -- "$early_rel")/s5-initrd.img"
+    VOLUME_COMBINED="/${combined_rel}"
     VOLUME_KERNEL="$version"
 }
 
@@ -351,6 +492,10 @@ PY
 
 confirm() {
     local prompt="$1" answer
+    if ((ASSUME_YES == 1)); then
+        printf '%s [y/N] y (--yes)\n' "$prompt"
+        return 0
+    fi
     [[ -r /dev/tty && -w /dev/tty ]] || die "Refusing to change boot files without a terminal confirmation"
     printf '%s [y/N] ' "$prompt" > /dev/tty
     IFS= read -r answer < /dev/tty || die "Confirmation was not read"
@@ -457,17 +602,170 @@ report_startup_check() {
     fi
 }
 
+assert_safe_script_path() {
+    local script="$1"
+    [[ -x "$script" && ! -L "$script" ]] || die "omen-acpi script is missing: ${script}"
+    [[ "$script" =~ ^[A-Za-z0-9._/-]+$ ]] \
+        || die "Script path cannot be placed in a systemd unit or hook: ${script}"
+}
+
+enable_kernel_sync() {
+    local script unit_dir hook_dir temporary
+    (($# == 0)) || die "enable kernel sync takes no arguments"
+    escalate_root --internal-enable-kernel-sync
+    script="$ROOT/omen-acpi"
+    assert_safe_script_path "$script"
+    need_cmd systemctl
+    need_cmd install
+    unit_dir="$(dirname -- "$SYNC_UNIT_PATH")"
+    hook_dir="$(dirname -- "$SYNC_HOOK_PATH")"
+    install -d -o root -g root -m 0755 "$unit_dir" "$hook_dir"
+
+    temporary="$(mktemp /tmp/omen-acpi-sync.unit.XXXXXX)"
+    cat > "$temporary" <<EOF
+# X-OMEN-ACPI-Kernel-Sync=1
+[Unit]
+Description=Refresh omen-acpi rEFInd stanza for the running kernel
+Documentation=file://${ROOT}/README.md
+After=local-fs.target
+ConditionPathExists=${EARLY_CPIO}
+
+[Service]
+Type=oneshot
+ExecStart=${script} --internal-sync
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    install -o root -g root -m 0644 "$temporary" "$SYNC_UNIT_PATH"
+    rm -f -- "$temporary"
+
+    temporary="$(mktemp /tmp/omen-acpi-sync.hook.XXXXXX)"
+    cat > "$temporary" <<EOF
+#!/bin/sh
+# X-OMEN-ACPI-Kernel-Sync=1
+# Retarget the omen-acpi rEFInd entry when a kernel's initrd is built, including
+# a newly installed kernel while still booted from the previous custom entry.
+set -eu
+version="\${1-}"
+[ -n "\$version" ] || exit 0
+[ -f /boot/vmlinuz-"\$version" ] || exit 0
+[ -f /boot/initrd.img-"\$version" ] || exit 0
+[ -f ${MANIFEST} ] || exit 0
+current="\$(sed -n 's/^KERNEL=//p' ${MANIFEST} 2>/dev/null | head -n1 || true)"
+should=0
+if [ "\$(uname -r)" = "\$version" ]; then
+    should=1
+elif [ -z "\$current" ]; then
+    should=1
+elif command -v dpkg >/dev/null 2>&1 && dpkg --compare-versions "\$version" ge "\$current"; then
+    should=1
+fi
+[ "\$should" = 1 ] || exit 0
+if ! ${script} --internal-sync --kernel "\$version"; then
+    printf 'WARNING: omen-acpi sync failed for kernel %s\n' "\$version" >&2
+fi
+exit 0
+EOF
+    install -o root -g root -m 0755 "$temporary" "$SYNC_HOOK_PATH"
+    rm -f -- "$temporary"
+
+    systemctl daemon-reload
+    systemctl enable "$SYNC_SERVICE_NAME"
+    printf 'Enabled automatic kernel sync: %s and %s\n' "$SYNC_UNIT_PATH" "$SYNC_HOOK_PATH"
+}
+
+disable_kernel_sync() {
+    local removed=0
+    (($# == 0)) || die "disable kernel sync takes no arguments"
+    escalate_root --internal-disable-kernel-sync
+    if [[ -e "$SYNC_UNIT_PATH" ]]; then
+        if [[ -L "$SYNC_UNIT_PATH" || ! -f "$SYNC_UNIT_PATH" ]] \
+            || ! grep -Fq 'X-OMEN-ACPI-Kernel-Sync=1' "$SYNC_UNIT_PATH"; then
+            printf 'Left %s in place.\n' "$SYNC_UNIT_PATH" >&2
+        else
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl disable "$SYNC_SERVICE_NAME" >/dev/null 2>&1 || true
+            fi
+            rm -f -- "$SYNC_UNIT_PATH"
+            removed=1
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl daemon-reload || true
+            fi
+        fi
+    fi
+    if [[ -e "$SYNC_HOOK_PATH" ]]; then
+        if [[ -L "$SYNC_HOOK_PATH" || ! -f "$SYNC_HOOK_PATH" ]] \
+            || ! grep -Fq 'X-OMEN-ACPI-Kernel-Sync=1' "$SYNC_HOOK_PATH"; then
+            printf 'Left %s in place.\n' "$SYNC_HOOK_PATH" >&2
+        else
+            rm -f -- "$SYNC_HOOK_PATH"
+            removed=1
+        fi
+    fi
+    if ((removed)); then
+        printf 'Removed automatic kernel sync.\n'
+    else
+        printf 'No automatic kernel sync was installed.\n'
+    fi
+}
+
+report_kernel_sync() {
+    local unit_ok=0 hook_ok=0
+    (($# == 0)) || die "kernel sync report takes no arguments"
+    if [[ -f "$SYNC_UNIT_PATH" && ! -L "$SYNC_UNIT_PATH" ]] \
+        && grep -Fq 'X-OMEN-ACPI-Kernel-Sync=1' "$SYNC_UNIT_PATH"; then
+        unit_ok=1
+    fi
+    if [[ -f "$SYNC_HOOK_PATH" && ! -L "$SYNC_HOOK_PATH" ]] \
+        && grep -Fq 'X-OMEN-ACPI-Kernel-Sync=1' "$SYNC_HOOK_PATH"; then
+        hook_ok=1
+    fi
+    if ((unit_ok || hook_ok)); then
+        printf 'kernel_sync=enabled'
+        ((unit_ok)) && printf ' %s' "$SYNC_UNIT_PATH"
+        ((hook_ok)) && printf ' %s' "$SYNC_HOOK_PATH"
+        printf '\n'
+    else
+        printf 'kernel_sync=disabled\n'
+    fi
+}
+
+stock_sha256() {
+    local stock="$1"
+    [[ -f "$stock" && ! -L "$stock" ]] || die "Stock initrd is missing or is a symlink: ${stock}"
+    sha256sum -- "$stock" | awk '{print $1}'
+}
+
+sync_is_current() {
+    local target="${1:-$(target_kernel)}" stock installed_kernel installed_stock
+    stock="/boot/initrd.img-${target}"
+    installed_kernel="$(manifest_field KERNEL || true)"
+    installed_stock="$(manifest_field STOCK_SHA256 || true)"
+    [[ -f "$EARLY_CPIO" && ! -L "$EARLY_CPIO" ]] || return 1
+    [[ -f "$COMBINED_INITRD" && ! -L "$COMBINED_INITRD" ]] || return 1
+    [[ -f "$MANIFEST" && ! -L "$MANIFEST" ]] || return 1
+    [[ -f "$stock" && ! -L "$stock" ]] || return 1
+    [[ "$installed_kernel" == "$target" ]] || return 1
+    [[ -n "$installed_stock" ]] || return 1
+    [[ "$installed_stock" == "$(stock_sha256 "$stock")" ]] || return 1
+    return 0
+}
+
 preflight() {
-    local command
+    local command target
     for command in python3 findmnt awk basename realpath grep tr uname mokutil; do
         need_cmd "$command"
     done
+    target="$(target_kernel)"
+    TARGET_KERNEL="$target"
     check_debian_family
     check_identity
     check_gpu
-    check_table_upgrade
+    check_table_upgrade "$target"
     check_secure_boot
-    volume_layout
+    volume_layout "$target"
     linux_options >/dev/null
     [[ ! -e "$REFIND_LINUX_CONF" || -f "$REFIND_LINUX_CONF" ]]
     [[ "$VOLUME_EARLY" == "/boot/omen-acpi/s5-early.cpio" ]] \
@@ -554,8 +852,9 @@ collect_and_build() {
 }
 
 cmd_install() {
-    local options root tool enable_login_check=0
+    local options root tool enable_login_check=0 enable_auto_sync=0
     parse_title_args "$@"
+    [[ -z "$TARGET_KERNEL" ]] || die "install does not accept --kernel"
     ((EUID != 0)) || die "Run install as the normal user. It will ask for sudo only to write the boot files."
     preflight
     suffix_menu_title
@@ -569,17 +868,20 @@ cmd_install() {
         "It will not edit ${REFIND_LINUX_CONF}, default_selection, timeout, scan options, NVRAM, or Windows." \
         "The NVIDIA 580 driver is not the measured 610 case. If NVDE is not 1, the loaded override can still leave the GPU powered." \
         "After a test, select the normal rEFInd Linux icon again. rEFInd may remember the last choice." \
-        "It will then ask whether to run the DSDT revision check at each graphical login."
+        "It will then ask about the login DSDT revision check and automatic kernel sync."
     confirm "Append the s5 stanza \"${MENU_TITLE}\"?"
     if ask_yes_no "Run the DSDT revision check at each graphical login?"; then
         enable_login_check=1
+    fi
+    if ask_yes_no "Automatically refresh the rEFInd stanza after kernel or initrd updates?"; then
+        enable_auto_sync=1
     fi
     sudo -- "$0" --internal-preflight "$MENU_TITLE"
     root="$(artifact_dir)"
     collect_and_build "$root"
     options="$(linux_options)"
     write_stanza "$root/stanza.txt" "$options"
-    sudo -- "$0" --internal-install "$root/DSDT.aml" "$root/stanza.txt" "$MENU_TITLE"
+    sudo -- "$0" --internal-install "$root/DSDT.aml" "$root/stanza.txt" "$MENU_TITLE" "$BASE_MENU_TITLE"
     printf '\nInstalled. Reboot and select "%s" once.\n' "$MENU_TITLE"
     printf 'Then select the normal Linux icon. Do not make the test stanza the default.\n'
     printf 'After that boot, ./scripts/check-dsdt-revision.sh must print matching.\n'
@@ -588,37 +890,87 @@ cmd_install() {
     else
         printf 'The DSDT revision check will not run at login.\n'
     fi
+    if ((enable_auto_sync)); then
+        sudo -- "$0" --internal-enable-kernel-sync
+    else
+        printf 'Automatic kernel sync is not enabled. Run ./omen-acpi enable-kernel-sync later, or ./omen-acpi sync after kernel updates.\n'
+    fi
+}
+
+cmd_enable_kernel_sync() {
+    (($# == 0)) || die "enable-kernel-sync takes no arguments"
+    check_debian_family
+    enable_kernel_sync
+}
+
+cmd_disable_kernel_sync() {
+    (($# == 0)) || die "disable-kernel-sync takes no arguments"
+    check_debian_family
+    disable_kernel_sync
 }
 
 cmd_repair() {
+    local sudo_args
     parse_title_args "$@"
     ((EUID != 0)) || die "Run repair as the normal user. It will ask for sudo only to rewrite the owned boot files."
     need_cmd sudo
-    if ((TITLE_FROM_USER == 0)); then
-        title_from_manifest
-    fi
+    ALLOW_OVERRIDE_BOOT=1
     preflight
-    if ((TITLE_FROM_USER == 1)); then
-        suffix_menu_title
-    fi
+    title_for_repair
     [[ -f "$EARLY_CPIO" && ! -L "$EARLY_CPIO" ]] \
         || die "The early CPIO is missing. Run install, not repair."
     printf '%s\n' \
         "This keeps the existing DSDT override and rebuilds ${COMBINED_INITRD}" \
-        "in front of a copy of the running kernel's stock initrd." \
+        "in front of a copy of kernel ${VOLUME_KERNEL}'s stock initrd." \
         "It rewrites only the owned stanza, named \"${MENU_TITLE}\"." \
         "It does not edit ${REFIND_LINUX_CONF}, default_selection, timeout, scan options, or Windows." \
         "It does not modify ${VOLUME_STOCK}."
     confirm "Rewrite the s5 stanza \"${MENU_TITLE}\"?"
-    sudo -- "$0" --internal-repair "$MENU_TITLE"
+    sudo_args=(--internal-repair "$MENU_TITLE" "$BASE_MENU_TITLE")
+    if [[ -n "$TARGET_KERNEL" ]]; then
+        sudo_args+=(--kernel "$TARGET_KERNEL")
+    fi
+    sudo -- "$0" "${sudo_args[@]}"
     printf '\nRepaired. Reboot and select "%s" again.\n' "$MENU_TITLE"
     printf 'After boot, ./scripts/check-dsdt-revision.sh must print matching.\n'
+}
+
+cmd_sync() {
+    local output sudo_args=()
+    parse_title_args "$@"
+    ((EUID != 0)) || die "Run sync as the normal user. It will ask for sudo only when a rewrite is needed."
+    need_cmd sudo
+    check_debian_family
+    if [[ ! -f "$EARLY_CPIO" || -L "$EARLY_CPIO" || ! -f "$MANIFEST" || -L "$MANIFEST" ]]; then
+        printf 'sync=skipped missing-payload\n'
+        return 0
+    fi
+    need_cmd sha256sum
+    TARGET_KERNEL="$(target_kernel)"
+    if sync_is_current "$TARGET_KERNEL"; then
+        printf 'sync=current kernel=%s\n' "$TARGET_KERNEL"
+        return 0
+    fi
+    VOLUME_KERNEL="$TARGET_KERNEL"
+    title_for_repair
+    printf '%s\n' \
+        "The installed stanza is behind kernel ${TARGET_KERNEL} or its stock initrd." \
+        "This keeps the existing DSDT override and rebuilds ${COMBINED_INITRD}" \
+        "for kernel ${VOLUME_KERNEL}, named \"${MENU_TITLE}\"."
+    confirm "Refresh the s5 stanza \"${MENU_TITLE}\"?"
+    sudo_args=(--internal-sync --kernel "$TARGET_KERNEL")
+    if ((TITLE_FROM_USER == 1)); then
+        sudo_args+=(--title "$BASE_MENU_TITLE")
+    fi
+    output="$(sudo -- "$0" "${sudo_args[@]}")"
+    printf '%s\n' "$output"
 }
 
 cmd_status() {
     (($# == 0)) || die "status takes no arguments"
     check_debian_family
     report_startup_check
+    report_kernel_sync
     if [[ -r "$REFIND_CONF" ]]; then
         "$0" --internal-status
     else
@@ -628,13 +980,15 @@ cmd_status() {
 }
 
 cmd_remove() {
-    (($# == 0)) || die "remove takes no arguments"
+    parse_title_args "$@"
+    ((TITLE_FROM_USER == 0)) || die "remove does not accept --title"
+    [[ -z "$TARGET_KERNEL" ]] || die "remove does not accept --kernel"
     check_debian_family
     ((EUID != 0)) || die "Run remove as the normal user. It will ask for sudo only to delete the owned files."
     need_cmd sudo
     printf '%s\n' \
         "This deletes the marked omen-acpi stanza and ${EARLY_CPIO}." \
-        "It also removes the login DSDT revision check, if install enabled one." \
+        "It also removes the login DSDT revision check and automatic kernel sync, if enabled." \
         "It does not edit ${REFIND_LINUX_CONF}, default_selection, timeout, scan options, or Windows."
     confirm "Remove the s5 test stanza?"
     sudo -- "$0" --internal-remove
@@ -642,9 +996,10 @@ cmd_remove() {
 }
 
 internal_preflight() {
-    local title="$1"
-    ((EUID == 0)) || die "internal preflight must run as root"
+    local title
+    escalate_root --internal-preflight "$@"
     (($# == 1)) || die "internal preflight expects a menu title"
+    title="$1"
     MENU_TITLE="$title"
     validate_menu_title
     [[ -f "$REFIND_CONF" && ! -L "$REFIND_CONF" ]] \
@@ -665,11 +1020,19 @@ PY
 }
 
 internal_install() {
-    local aml="$1" stanza_file="$2" title="$3" work options
-    ((EUID == 0)) || die "internal install must run as root"
-    (($# == 3)) || die "internal install expects an AML path, a stanza file, and a menu title"
+    local aml stanza_file title base_title work options stock
+    escalate_root --internal-install "$@"
+    (($# == 4)) || die "internal install expects an AML path, a stanza file, a menu title, and a base title"
+    aml="$1"
+    stanza_file="$2"
+    title="$3"
+    base_title="$4"
     MENU_TITLE="$title"
+    BASE_MENU_TITLE="$base_title"
     validate_menu_title
+    MENU_TITLE="$BASE_MENU_TITLE"
+    validate_menu_title
+    MENU_TITLE="$title"
     [[ -f "$aml" && ! -L "$aml" && -f "$stanza_file" && ! -L "$stanza_file" ]] \
         || die "Install payload is missing or is a symlink"
     preflight
@@ -698,16 +1061,19 @@ internal_install() {
     if [[ -e "$EARLY_CPIO" || -e "$COMBINED_INITRD" || -e "$MANIFEST" ]]; then
         die "Payload files already exist. Remove them before installing again: ${PAYLOAD_DIR}"
     fi
-    write_combined_initrd "$work/s5-early.cpio" "/boot/initrd.img-${VOLUME_KERNEL}" "$work/s5-initrd.img"
+    stock="/boot/initrd.img-${VOLUME_KERNEL}"
+    write_combined_initrd "$work/s5-early.cpio" "$stock" "$work/s5-initrd.img"
     install -o root -g root -m 0644 "$work/s5-early.cpio" "$EARLY_CPIO"
     install -o root -g root -m 0644 "$work/s5-initrd.img" "$COMBINED_INITRD"
     {
         printf 'VARIANT=s5\n'
         printf 'TITLE=%s\n' "$MENU_TITLE"
+        printf 'BASE_TITLE=%s\n' "$BASE_MENU_TITLE"
         printf 'KERNEL=%s\n' "$VOLUME_KERNEL"
         printf 'PARTUUID=%s\n' "$VOLUME_PARTUUID"
         printf 'AML_SHA256=%s\n' "$(sha256sum -- "$aml" | awk '{print $1}')"
         printf 'CPIO_SHA256=%s\n' "$(sha256sum -- "$EARLY_CPIO" | awk '{print $1}')"
+        printf 'STOCK_SHA256=%s\n' "$(stock_sha256 "$stock")"
         printf 'COMBINED_SHA256=%s\n' "$(sha256sum -- "$COMBINED_INITRD" | awk '{print $1}')"
     } > "$work/manifest.txt"
     install -o root -g root -m 0644 "$work/manifest.txt" "$MANIFEST"
@@ -791,15 +1157,66 @@ PY
 }
 
 internal_repair() {
-    local title="$1" work options stock
-    ((EUID == 0)) || die "internal repair must run as root"
-    (($# == 1)) || die "internal repair expects a menu title"
+    local title="" base_title="" work options stock
+    escalate_root --internal-repair "$@"
+    (($# >= 1)) || die "internal repair expects a menu title"
+    title="$1"
+    shift
+    if (($#)) && [[ "$1" != --* ]]; then
+        base_title="$1"
+        shift
+    fi
+    while (($#)); do
+        case "$1" in
+            --kernel)
+                shift
+                (($#)) || die "--kernel requires a version"
+                validate_kernel_arg "$1"
+                TARGET_KERNEL="$1"
+                ;;
+            --kernel=*)
+                TARGET_KERNEL="${1#--kernel=}"
+                validate_kernel_arg "$TARGET_KERNEL"
+                ;;
+            *)
+                die "Unknown internal repair argument: $1"
+                ;;
+        esac
+        shift
+    done
     MENU_TITLE="$title"
     validate_menu_title
+    if [[ -n "$base_title" ]]; then
+        BASE_MENU_TITLE="$base_title"
+        MENU_TITLE="$BASE_MENU_TITLE"
+        validate_menu_title
+        MENU_TITLE="$title"
+    else
+        BASE_MENU_TITLE="$(manifest_field BASE_TITLE || true)"
+        if [[ -z "$BASE_MENU_TITLE" ]]; then
+            BASE_MENU_TITLE="$(
+                python3 - "$STANZA_PY" "$MENU_TITLE" "$(manifest_field KERNEL || true)" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("refind_stanza", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+old = sys.argv[3] or None
+try:
+    print(module.base_title(sys.argv[2], old))
+except module.StanzaError as exc:
+    raise SystemExit(str(exc))
+PY
+            )"
+        fi
+    fi
     [[ -f "$REFIND_CONF" && ! -L "$REFIND_CONF" ]] || die "rEFInd config is missing or is a symlink"
     [[ -f "$EARLY_CPIO" && ! -L "$EARLY_CPIO" ]] || die "Early CPIO is missing or is a symlink"
+    ALLOW_OVERRIDE_BOOT=1
     preflight
     need_cmd cmp
+    need_cmd sha256sum
     stock="/boot/initrd.img-${VOLUME_KERNEL}"
     work="$(mktemp -d /tmp/omen-acpi-refind.XXXXXX)"
     # shellcheck disable=SC2064
@@ -810,14 +1227,21 @@ internal_repair() {
     write_stanza "$work/stanza.txt" "$options"
     rewrite_owned_stanza "$work/stanza.txt"
     if [[ -f "$MANIFEST" && ! -L "$MANIFEST" ]]; then
-        python3 - "$MANIFEST" "$MENU_TITLE" "$VOLUME_KERNEL" \
+        python3 - "$MANIFEST" "$MENU_TITLE" "$BASE_MENU_TITLE" "$VOLUME_KERNEL" \
+            "$(stock_sha256 "$stock")" \
             "$(sha256sum -- "$COMBINED_INITRD" | awk '{print $1}')" <<'PY'
 from pathlib import Path
 import sys
 
-path, title, kernel, digest = sys.argv[1:]
+path, title, base_title, kernel, stock_digest, digest = sys.argv[1:]
 lines = Path(path).read_text(encoding="utf-8").splitlines()
-updates = {"TITLE": title, "KERNEL": kernel, "COMBINED_SHA256": digest}
+updates = {
+    "TITLE": title,
+    "BASE_TITLE": base_title,
+    "KERNEL": kernel,
+    "STOCK_SHA256": stock_digest,
+    "COMBINED_SHA256": digest,
+}
 seen = set()
 rewritten = []
 for line in lines:
@@ -835,6 +1259,27 @@ PY
     fi
     printf 'Rewrote the s5 stanza to load %s\n' "$COMBINED_INITRD"
     printf 'The stock initrd was not modified: %s\n' "$stock"
+}
+
+internal_sync() {
+    escalate_root --internal-sync "$@"
+    parse_title_args "$@"
+    check_debian_family
+    if [[ ! -f "$EARLY_CPIO" || -L "$EARLY_CPIO" || ! -f "$MANIFEST" || -L "$MANIFEST" ]]; then
+        printf 'sync=skipped missing-payload\n'
+        return 0
+    fi
+    need_cmd sha256sum
+    TARGET_KERNEL="$(target_kernel)"
+    if sync_is_current "$TARGET_KERNEL"; then
+        printf 'sync=current kernel=%s\n' "$TARGET_KERNEL"
+        return 0
+    fi
+    ALLOW_OVERRIDE_BOOT=1
+    preflight
+    title_for_repair
+    internal_repair "$MENU_TITLE" "$BASE_MENU_TITLE" --kernel "$TARGET_KERNEL"
+    printf 'sync=updated kernel=%s title=%s\n' "$VOLUME_KERNEL" "$MENU_TITLE"
 }
 
 # rEFInd writes the initrd token with EFI backslashes, for example
@@ -889,7 +1334,8 @@ PY
 }
 
 internal_remove() {
-    ((EUID == 0)) || die "internal remove must run as root"
+    escalate_root --internal-remove "$@"
+    disable_kernel_sync
     [[ -f "$REFIND_CONF" && ! -L "$REFIND_CONF" ]] || die "rEFInd config is missing or is a symlink"
     python3 - "$STANZA_PY" "$REFIND_CONF" <<'PY'
 import importlib.util
@@ -961,11 +1407,20 @@ case "$command" in
     repair)
         cmd_repair "$@"
         ;;
+    sync)
+        cmd_sync "$@"
+        ;;
     status)
         cmd_status "$@"
         ;;
     remove)
         cmd_remove "$@"
+        ;;
+    enable-kernel-sync)
+        cmd_enable_kernel_sync "$@"
+        ;;
+    disable-kernel-sync)
+        cmd_disable_kernel_sync "$@"
         ;;
     --internal-preflight)
         internal_preflight "$@"
@@ -975,6 +1430,9 @@ case "$command" in
         ;;
     --internal-repair)
         internal_repair "$@"
+        ;;
+    --internal-sync)
+        internal_sync "$@"
         ;;
     --internal-status)
         internal_status "$@"
@@ -994,6 +1452,15 @@ case "$command" in
         ;;
     --internal-report-startup-check)
         report_startup_check "$@"
+        ;;
+    --internal-enable-kernel-sync)
+        enable_kernel_sync "$@"
+        ;;
+    --internal-disable-kernel-sync)
+        disable_kernel_sync "$@"
+        ;;
+    --internal-report-kernel-sync)
+        report_kernel_sync "$@"
         ;;
     *)
         usage >&2

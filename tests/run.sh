@@ -31,6 +31,9 @@ bash "$ROOT/tests/test_check_dsdt_revision.sh"
 printf 'login check...\n'
 bash "$ROOT/tests/test_startup_check.sh"
 
+printf 'kernel sync check...\n'
+bash "$ROOT/tests/test_kernel_sync.sh"
+
 printf 'current boot check...\n'
 bash "$ROOT/tests/test_current_boot.sh"
 
@@ -41,8 +44,12 @@ fi
 
 printf 'help text...\n'
 help_text="$(./omen-acpi --help)"
-grep -Fq 'omen-acpi {install|repair|status|remove}' <<<"$help_text"
-grep -Fq 'Pop!_OS (omen-acpi s5 fix)' <<<"$help_text"
+grep -Fq 'omen-acpi {install|repair|sync|status|remove|enable-kernel-sync|disable-kernel-sync}' <<<"$help_text"
+grep -Fq 'KUbuntu' <<<"$help_text"
+grep -Fq '{prefix} {kernel} omen-acpi' <<<"$help_text"
 grep -Fq 'graphical login' <<<"$help_text"
+grep -Fq 'automatic kernel sync' <<<"$help_text"
+grep -Fq -- '--yes' <<<"$help_text"
+grep -Fq -- '--kernel' <<<"$help_text"
 
 printf 'all tests: PASS\n'

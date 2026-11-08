@@ -75,7 +75,7 @@ class RefindStanzaTest(unittest.TestCase):
 
     def test_default_title_and_custom_title(self) -> None:
         self.assertIn(
-            'menuentry "Pop!_OS (omen-acpi s5 fix)" {',
+            f'menuentry "{refind_stanza.DEFAULT_TITLE}" {{',
             self.stanza(),
         )
         custom = refind_stanza.render_stanza(
@@ -84,10 +84,10 @@ class RefindStanzaTest(unittest.TestCase):
             loader="/boot/vmlinuz-7.1.5-76070105-generic",
             initrd="/boot/omen-acpi/s5-initrd.img",
             options=OPTIONS,
-            title="Ubuntu (omen-acpi s5 fix)",
+            title="Ubuntu",
         )
         installed = refind_stanza.append_stanza(STOCK, custom)
-        self.assertIn('menuentry "Ubuntu (omen-acpi s5 fix)" {', installed)
+        self.assertIn('menuentry "Ubuntu" {', installed)
         self.assertEqual(refind_stanza.remove_stanza(installed), STOCK)
         with self.assertRaises(refind_stanza.StanzaError):
             refind_stanza.validate_title('bad "title"')
@@ -98,15 +98,12 @@ class RefindStanzaTest(unittest.TestCase):
             refind_stanza.DEFAULT_TITLE,
             kernel,
         )
-        custom = refind_stanza.title_with_kernel(
-            "Ubuntu (omen-acpi s5 fix)",
-            kernel,
-        )
+        custom = refind_stanza.title_with_kernel("Ubuntu", kernel)
         self.assertEqual(
             default,
-            f"Pop!_OS (omen-acpi s5 fix) {kernel}",
+            f"{refind_stanza.DEFAULT_TITLE} {kernel} omen-acpi",
         )
-        self.assertEqual(custom, f"Ubuntu (omen-acpi s5 fix) {kernel}")
+        self.assertEqual(custom, f"Ubuntu {kernel} omen-acpi")
         self.assertIn(
             f'menuentry "{custom}" {{',
             refind_stanza.render_stanza(
@@ -119,9 +116,39 @@ class RefindStanzaTest(unittest.TestCase):
             ),
         )
         with self.assertRaises(refind_stanza.StanzaError):
-            refind_stanza.title_with_kernel("Ubuntu (omen-acpi s5 fix)", "6.8 0")
+            refind_stanza.title_with_kernel("Ubuntu", "6.8 0")
         with self.assertRaises(refind_stanza.StanzaError):
             refind_stanza.title_with_kernel("U" * 70, kernel)
+
+    def test_retitle_strips_the_previous_kernel_suffix(self) -> None:
+        old = "7.0.0-30-generic"
+        new = "7.0.0-43-generic"
+        self.assertEqual(
+            refind_stanza.base_title(f"KUbuntu {old} omen-acpi", old),
+            "KUbuntu",
+        )
+        self.assertEqual(
+            refind_stanza.base_title(f"KUbuntu (omen-acpi s5 fix) {old}", old),
+            "KUbuntu",
+        )
+        self.assertEqual(
+            refind_stanza.retitle_for_kernel(
+                f"KUbuntu {old} omen-acpi",
+                new,
+                old_kernel=old,
+            ),
+            f"KUbuntu {new} omen-acpi",
+        )
+        self.assertEqual(
+            refind_stanza.retitle_for_kernel(
+                "Ubuntu",
+                new,
+                old_kernel=old,
+            ),
+            f"Ubuntu {new} omen-acpi",
+        )
+        with self.assertRaises(refind_stanza.StanzaError):
+            refind_stanza.retitle_for_kernel(f" {old}", new, old_kernel=old)
 
     def test_debian_family_ids(self) -> None:
         self.assertTrue(refind_stanza.debian_family('ID=debian\n'))

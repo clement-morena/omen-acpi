@@ -13,7 +13,9 @@ import re
 
 BEGIN = "# BEGIN omen-acpi-refind s5"
 END = "# END omen-acpi-refind s5"
-DEFAULT_TITLE = "Pop!_OS (omen-acpi s5 fix)"
+DEFAULT_TITLE = "KUbuntu"
+TITLE_MARKER = "omen-acpi"
+_LEGACY_TITLE_MARK = " (omen-acpi s5 fix)"
 _UNSAFE_TITLE = set('"\r\n\\{}')
 
 # Lines that select the default entry, the menu timeout, or what rEFInd scans.
@@ -56,21 +58,68 @@ def menuentry_line(title: str) -> str:
 
 
 def title_with_kernel(title: str, kernel: str) -> str:
-    """Return a menu title with the kernel version appended.
+    """Return ``{prefix} {kernel} omen-acpi``.
 
-    ``title`` is the default name or the ``--title`` value. The installed
-    entry always uses that text, a space, and the kernel version.
+    ``title`` is the user-selected prefix (``DEFAULT_TITLE`` or ``--title``).
     """
 
-    base = validate_title(title)
+    base = base_title(title, kernel)
     if not isinstance(kernel, str) or _KERNEL_VERSION.fullmatch(kernel) is None:
         raise StanzaError("kernel version is empty or unsafe")
-    combined = f"{base} {kernel}"
+    combined = f"{base} {kernel} {TITLE_MARKER}"
     if len(combined) > 80:
         raise StanzaError(
             "menu title plus kernel version must be at most 80 characters"
         )
     return validate_title(combined)
+
+
+def base_title(title: str, kernel: str | None = None) -> str:
+    """Return the user-selected title prefix without kernel / marker suffixes."""
+
+    base = validate_title(title)
+    if (
+        isinstance(kernel, str)
+        and _KERNEL_VERSION.fullmatch(kernel) is not None
+        and base.endswith(f" {kernel} {TITLE_MARKER}")
+    ):
+        base = base[: -(len(kernel) + len(TITLE_MARKER) + 2)]
+    elif base.endswith(f" {TITLE_MARKER}"):
+        base = base[: -(len(TITLE_MARKER) + 1)]
+        if (
+            isinstance(kernel, str)
+            and _KERNEL_VERSION.fullmatch(kernel) is not None
+            and base.endswith(f" {kernel}")
+        ):
+            base = base[: -(len(kernel) + 1)]
+    elif (
+        isinstance(kernel, str)
+        and _KERNEL_VERSION.fullmatch(kernel) is not None
+        and base.endswith(f" {kernel}")
+    ):
+        # Legacy: "{prefix} {kernel}" or "{prefix} (omen-acpi s5 fix) {kernel}"
+        base = base[: -(len(kernel) + 1)]
+
+    if base.endswith(_LEGACY_TITLE_MARK):
+        base = base[: -len(_LEGACY_TITLE_MARK)]
+
+    if not base.strip() or base != base.strip():
+        raise StanzaError("menu title has no base name before the kernel version")
+    return validate_title(base)
+
+
+def retitle_for_kernel(
+    title: str,
+    new_kernel: str,
+    old_kernel: str | None = None,
+) -> str:
+    """Return a menu title retargeted to ``new_kernel``.
+
+    When ``old_kernel`` is set, a trailing kernel / ``omen-acpi`` suffix is
+    stripped first so a later kernel upgrade does not stack versions.
+    """
+
+    return title_with_kernel(base_title(title, old_kernel), new_kernel)
 
 
 def debian_family(os_release: str) -> bool:

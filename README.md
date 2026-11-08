@@ -69,16 +69,15 @@ Boot the normal rEFInd Linux icon, then:
 ./omen-acpi install
 ```
 
-To use another menu name:
+To use another menu title prefix:
 
 ```bash
-./omen-acpi install --title "Ubuntu (omen-acpi s5 fix)"
+./omen-acpi install --title "Ubuntu"
 ```
 
-The default name is `Pop!_OS (omen-acpi s5 fix)`. Install appends the running
-kernel version to that name, including when `--title` is set. For kernel
-`7.1.5-76070105-generic` the entry is
-`Pop!_OS (omen-acpi s5 fix) 7.1.5-76070105-generic`.
+The default prefix is `KUbuntu`. The installed entry is always
+`{prefix} {kernel} omen-acpi`. For kernel `7.1.5-76070105-generic` the entry
+is `KUbuntu 7.1.5-76070105-generic omen-acpi`.
 
 Install writes:
 
@@ -113,6 +112,31 @@ notification cannot be shown. `OMEN_ACPI_NOTIFY=0` skips the notification.
 yes writes `~/.config/autostart/omen-acpi-dsdt-check.desktop`. `remove`
 deletes that entry. `status` reports whether it is enabled.
 
+`install` also asks whether to refresh the rEFInd stanza automatically after
+kernel or initrd updates. Answering yes installs:
+
+- `/etc/systemd/system/omen-acpi-sync.service`, enabled for boot
+- `/etc/initramfs/post-update.d/omen-acpi-sync`, which runs when a kernel's
+  initrd is built
+
+The initramfs hook calls `omen-acpi --internal-sync --kernel <version>` for
+the kernel whose initrd was just built. That retargets the custom icon to a
+newly installed kernel **before reboot**, including when you are still booted
+from the previous custom entry. Same-kernel initrd rebuilds (for example an
+NVIDIA driver update) refresh the combined initrd in place. Sync only rebuilds
+the combined initrd and owned stanza; it does not recollect ACPI tables.
+
+On an install that already has the payload but no hooks yet, or to refresh the
+hook after this change:
+
+```bash
+./omen-acpi enable-kernel-sync
+./omen-acpi sync --yes
+```
+
+`disable-kernel-sync` removes only the unit and hook. Both commands ask for
+`sudo` when they need to write under `/etc`.
+
 Private firmware archives stay in
 `${XDG_DATA_HOME:-$HOME/.local/share}/omen-acpi-refind`. Do not publish them.
 
@@ -123,28 +147,33 @@ Private firmware archives stay in
 ```
 
 This reports whether the marked stanza, the early CPIO, and the manifest are
-present, whether the current boot used `s5-initrd.img`, and whether the
-login revision check is enabled. An enabled check names the script it runs.
+present, whether the current boot used `s5-initrd.img`, whether the login
+revision check is enabled, and whether automatic kernel sync is enabled.
 
 ## Repair and updates
 
 `repair` keeps the DSDT override already in `s5-early.cpio`. It concatenates
 that file in front of a copy of the running kernel's stock initrd and
-rewrites the owned stanza. It refuses to run from the test entry, and it
-refuses unless the BIOS is still `F.13`.
+rewrites the owned stanza, including the kernel version in the menu title.
+It refuses to run from the test entry, and it refuses unless the BIOS is
+still `F.13`.
 
 ```bash
 ./omen-acpi repair
-./omen-acpi repair --title "Ubuntu (omen-acpi s5 fix)"
+./omen-acpi repair --title "Ubuntu"
+./omen-acpi sync --yes
 ```
 
-Without `--title`, `repair` reuses the `TITLE=` line in the manifest. With
-`--title`, it uses that name plus the running kernel version.
+Without `--title`, `repair` and `sync` reuse the installed prefix from
+`BASE_TITLE=` in the manifest (or strip kernel / `omen-acpi` suffixes from
+older manifests) and build `{prefix} {kernel} omen-acpi`. With `--title`,
+that value is the new prefix. `--yes` skips the confirmation prompt.
 
 | Change | What to do |
 | --- | --- |
-| NVIDIA driver only, same kernel | Boot the normal icon, install the driver, reboot to the normal icon if the package asks, then run `./omen-acpi repair`. Do not select the override entry until `repair` has finished. |
-| Kernel or distribution upgrade | Boot the normal icon, run `./omen-acpi remove`, update, reboot to the normal icon. Run `./omen-acpi install` again only if you still want the override and the BIOS is still `F.13`. |
+| NVIDIA driver only, same kernel | With automatic sync enabled, the initramfs hook refreshes the stanza when the stock initrd is rebuilt. Otherwise run `./omen-acpi sync` or `./omen-acpi repair`. |
+| Kernel upgrade | With automatic sync enabled, the initramfs hook retargets the custom icon to the new kernel while you are still on the old boot (stock or custom). Reboot and select the custom icon to run the new kernel with the override. Without the hook, run `./omen-acpi sync --kernel <new-version>` or boot the new kernel and run `./omen-acpi sync`. |
+| Distribution upgrade or uncertain BIOS | Boot the normal icon, run `./omen-acpi remove`, update, reboot to the normal icon. Run `./omen-acpi install` again only if you still want the override and the BIOS is still `F.13`. |
 | BIOS change | Run `./omen-acpi remove`. The command refuses to continue unless the BIOS is still `F.13`. |
 
 ## Remove
@@ -158,6 +187,6 @@ From the normal Linux icon:
 That deletes the marked stanza, `/boot/omen-acpi/s5-early.cpio`,
 `/boot/omen-acpi/s5-initrd.img`, and `/boot/omen-acpi/s5-manifest.txt`. It
 also deletes the login check
-`~/.config/autostart/omen-acpi-dsdt-check.desktop` when install created it.
-It leaves the rest of `refind.conf` in place, and it does not delete
-`refind.conf.omen-acpi-s5-before`.
+`~/.config/autostart/omen-acpi-dsdt-check.desktop` and the automatic kernel
+sync unit/hook when install created them. It leaves the rest of `refind.conf`
+in place, and it does not delete `refind.conf.omen-acpi-s5-before`.
