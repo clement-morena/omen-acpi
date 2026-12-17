@@ -18,3 +18,6 @@ The menu title prefix defaults to `KUbuntu` and can be changed with
   manifests store `BASE_TITLE` and `STOCK_SHA256`.
 - Add `--yes` to skip confirmation on `repair`, `sync`, and `remove`.
 - Menu entries use `{prefix} {kernel} omen-acpi` (default prefix `KUbuntu`).
+- The login DSDT check also notifies when the NVIDIA driver did not load,
+  when the kernel log shows an NVIDIA API mismatch, or when a live
+  `nvidia-smi` query fails.

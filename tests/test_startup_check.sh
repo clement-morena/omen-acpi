@@ -40,9 +40,9 @@ grep -Fq 'not the omen-acpi login check' <<<"$kept"
 
 help_text="$("$OMEN" --help)"
 grep -Fq 'graphical login' <<<"$help_text"
-grep -Fq 'Run the DSDT revision check at each graphical login' <<<"$(
+grep -Fq 'Run the DSDT and NVIDIA driver check at each graphical login' <<<"$(
     # The question is in the install body, not --help. Confirm the source still asks it.
-    grep -F 'ask_yes_no "Run the DSDT revision check at each graphical login?"' "$OMEN"
+    grep -F 'ask_yes_no "Run the DSDT and NVIDIA driver check at each graphical login?"' "$OMEN"
 )"
 
 printf 'startup-check: PASS\n'

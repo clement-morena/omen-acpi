@@ -70,7 +70,7 @@ Debian-based rEFInd installer for the S5 DSDT override.
 
   install   Collect this machine's DSDT, build the s5 variant, and append one
             manual rEFInd stanza. Does not edit refind_linux.conf.
-            Then asks whether to run the DSDT revision check at each
+            Then asks whether to run the DSDT and NVIDIA driver check at each
             graphical login, and whether to refresh the stanza automatically
             after kernel or initrd updates.
   repair    Keep the existing override and rebuild the initrd copy after a
@@ -539,8 +539,8 @@ enable_startup_check() {
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=OMEN ACPI DSDT revision check
-Comment=Notify when the loaded DSDT OEM revision is not 0107200A
+Name=OMEN ACPI boot check
+Comment=Notify when the loaded DSDT OEM revision is not 0107200A or the NVIDIA driver failed
 Exec=${script} --startup
 Terminal=false
 StartupNotify=false
@@ -868,9 +868,9 @@ cmd_install() {
         "It will not edit ${REFIND_LINUX_CONF}, default_selection, timeout, scan options, NVRAM, or Windows." \
         "The NVIDIA 580 driver is not the measured 610 case. If NVDE is not 1, the loaded override can still leave the GPU powered." \
         "After a test, select the normal rEFInd Linux icon again. rEFInd may remember the last choice." \
-        "It will then ask about the login DSDT revision check and automatic kernel sync."
+        "It will then ask about the login DSDT and NVIDIA driver check and automatic kernel sync."
     confirm "Append the s5 stanza \"${MENU_TITLE}\"?"
-    if ask_yes_no "Run the DSDT revision check at each graphical login?"; then
+    if ask_yes_no "Run the DSDT and NVIDIA driver check at each graphical login?"; then
         enable_login_check=1
     fi
     if ask_yes_no "Automatically refresh the rEFInd stanza after kernel or initrd updates?"; then

@@ -103,10 +103,15 @@ Confirm the override:
 ```
 
 The script reads the current boot's kernel log and exits successfully only
-when the loaded DSDT OEM revision is `0107200A`. The terminal prints
-`matching` or `not matching`. A mismatch also raises a desktop notification
-that stays until it is closed. The revision result is the same when a
-notification cannot be shown. `OMEN_ACPI_NOTIFY=0` skips the notification.
+when the loaded DSDT OEM revision is `0107200A` and the NVIDIA driver
+loaded without an API mismatch. The terminal prints `matching` or
+`not matching` for the DSDT revision. A DSDT mismatch or an NVIDIA driver
+error also raises a desktop notification that stays until it is closed.
+The check result is the same when a notification cannot be shown.
+`OMEN_ACPI_NOTIFY=0` skips the notification. A live run also requires the
+`nvidia` module and, when `nvidia-smi` is installed, a successful
+`nvidia-smi` query. The S5 shutdown path needs that driver, because the
+driver is what sets `NVDE`.
 
 `install` asks whether to run that check at each graphical login. Answering
 yes writes `~/.config/autostart/omen-acpi-dsdt-check.desktop`. `remove`
